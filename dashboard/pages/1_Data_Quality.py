@@ -1,6 +1,6 @@
 
-"""Page 2 - Data Quality (owner: A).
-Shows DHS measurement flags, missingness and their relationship
+"""Page 1 - Data Quality (owner: A).
+Shows measurement flags, missingness and their relationship
 with nutritional risk.
 """
 
@@ -20,13 +20,20 @@ sel, label = sidebar_filters(df)
 
 
 # --------------------------------------------------
-# Helper: survey-weighted missingness percentage
+# Helper functions
 # --------------------------------------------------
+
 def weighted_missing(data, col):
     missing = data[col].isna().astype(float)
     temp = data.copy()
     temp["_missing"] = missing
     return wpct(temp, "_missing")
+
+
+def weighted_percentage(data, condition):
+    temp = data.copy()
+    temp["_value"] = condition.astype(float)
+    return wpct(temp, "_value")
 
 
 def missing_by_group(data, group, measures):
@@ -46,33 +53,34 @@ def missing_by_group(data, group, measures):
 # --------------------------------------------------
 # KPIs
 # --------------------------------------------------
+
 st.subheader(f"Data quality overview: {label}")
 
 c = st.columns(4)
 
 c[0].metric(
-    "DHS-flagged records",
+    "% Flagged",
     f"{wpct(sel, 'implausible_any'):.2f}%"
 )
 
 c[1].metric(
-    "HAZ missing",
-    f"{weighted_missing(sel, 'haz'):.2f}%"
+    "% Height missing",
+    f"{weighted_percentage(sel, sel['haz_missing'].eq(1)):.2f}%"
 )
 
 c[2].metric(
-    "WAZ missing",
-    f"{weighted_missing(sel, 'waz'):.2f}%"
+    "% Birth weight not recorded",
+    f"{weighted_percentage(sel, sel['bw_recorded'].eq(0)):.2f}%"
 )
 
 c[3].metric(
-    "WHZ missing",
-    f"{weighted_missing(sel, 'whz'):.2f}%"
+    "Flagged HAZ count",
+    f"{sel['dhs_flag_haz'].eq(1).sum():,}"
 )
 
 st.caption(
-    "DHS-flagged means at least one HAZ, WAZ or WHZ measurement "
-    "was flagged. Missing measurements are not automatically errors."
+    "DHS flags identify measurements requiring quality checks. "
+    "Missing measurements are not automatically errors."
 )
 
 
@@ -84,36 +92,41 @@ tab1, tab2, tab3 = st.tabs([
 
 
 # ==================================================
-# TAB 1: ERRORS VS REAL RISK
+# TAB 1: FOUR GROUPS
 # ==================================================
+
 with tab1:
 
-    st.subheader("Four groups: measurement flags and nutritional risk")
+    st.subheader("Four groups: data quality and nutritional outcome")
 
     valid = (
         sel["implausible_any"].notna()
-        & sel["any_failure"].notna()
+        & sel["any_failure"].notna().isin([True, False])
         & sel["sample_wt"].notna()
         & (sel["sample_wt"] > 0)
     )
 
+    # Include all records with valid weights and flag status.
+    # Missing nutritional outcomes are assigned to Missing.
     t = sel.loc[
-        valid,
+        sel["implausible_any"].notna()
+        & sel["sample_wt"].notna()
+        & (sel["sample_wt"] > 0),
         ["implausible_any", "any_failure", "sample_wt"]
     ].copy()
 
     conditions = [
-        (t.implausible_any == 1) & (t.any_failure == 1),
-        (t.implausible_any == 1) & (t.any_failure == 0),
-        (t.implausible_any == 0) & (t.any_failure == 1),
-        (t.implausible_any == 0) & (t.any_failure == 0)
+        t["implausible_any"].eq(1),
+        t["implausible_any"].eq(0) & t["any_failure"].isna(),
+        t["implausible_any"].eq(0) & t["any_failure"].eq(1),
+        t["implausible_any"].eq(0) & t["any_failure"].eq(0)
     ]
 
     labels = [
-        "Flagged + nutritional risk",
-        "Flagged + no identified risk",
-        "Not flagged + nutritional risk",
-        "Not flagged + no identified risk"
+        "Data error",
+        "Missing",
+        "Real risk",
+        "Normal"
     ]
 
     t["group"] = np.select(
@@ -123,7 +136,8 @@ with tab1:
     )
 
     summary = (
-        t.groupby("group")["sample_wt"].sum()
+        t.groupby("group", observed=True)["sample_wt"]
+        .sum()
         .reindex(labels, fill_value=0)
         .reset_index()
     )
@@ -142,8 +156,14 @@ with tab1:
         x="group",
         y="percentage",
         color="group",
-        color_discrete_sequence=[ALERT, GREY, BLUE, NAVY],
-        title="Children grouped by data flags and nutritional risk",
+        category_orders={"group": labels},
+        color_discrete_map={
+            "Data error": ALERT,
+            "Missing": GREY,
+            "Real risk": NAVY,
+            "Normal": BLUE
+        },
+        title="Children classified into four groups",
         labels={
             "group": "",
             "percentage": "Weighted share (%)"
@@ -156,19 +176,22 @@ with tab1:
     st.plotly_chart(fig, width="stretch")
 
     so_what(
-        "A measurement flag and nutritional risk are different concepts. "
-        "Children need valid measurements before nutritional decisions are made."
+        "Data errors, missing measurements and genuine nutritional risk "
+        "are separate groups. Nutritional decisions should use valid "
+        "measurements rather than flagged records."
     )
 
     st.caption(
-        "Four-group percentages use children with both a known flag status "
-        "and a known nutritional outcome."
+        "Each child is assigned to one group. Flagged records are classified "
+        "as Data error first; unflagged records are then classified by "
+        "missing or available nutritional outcome."
     )
 
 
 # ==================================================
 # TAB 2: WHERE ERRORS HAPPEN
 # ==================================================
+
 with tab2:
 
     st.subheader("DHS-flagged measurements by indicator")
@@ -237,9 +260,16 @@ with tab2:
             wealth_long,
             x="wealth_quintile",
             y="Missing percentage",
-            color="wealth_quintile",
-            category_orders={"wealth_quintile": WEALTH},
-            color_discrete_map=WEALTH_COLOURS,
+            color="Measure",
+            category_orders={
+                "wealth_quintile": WEALTH,
+                "Measure": ["HAZ", "WAZ", "WHZ"]
+            },
+            color_discrete_map={
+                "HAZ": NAVY,
+                "WAZ": BLUE,
+                "WHZ": STEEL
+            },
             title="Missing measurements across wealth groups",
             labels={
                 "wealth_quintile": "Wealth group",
@@ -249,7 +279,6 @@ with tab2:
             height=400
         )
 
-        fig.update_layout(showlegend=False)
         st.plotly_chart(fig, width="stretch")
 
         so_what(
@@ -257,64 +286,85 @@ with tab2:
             "This should be considered when comparing nutrition outcomes."
         )
 
-    st.subheader("Missing measurements across states")
+    # --------------------------------------------------
+    # Flagged percentage by state
+    # --------------------------------------------------
 
-    state_data = missing_by_group(
-        sel,
-        "state",
-        ["haz", "waz", "whz"]
+    st.subheader("DHS-flagged records by state/UT")
+
+    # Use the complete dataset so the state comparison
+    # and national reference line remain consistent.
+    state_rows = []
+
+    for state, part in df.groupby("state", observed=True):
+        state_rows.append({
+            "state": state,
+            "Flagged percentage": wpct(part, "implausible_any")
+        })
+
+    state_data = pd.DataFrame(state_rows)
+
+    national_flagged = wpct(df, "implausible_any")
+
+    state_data["Comparison"] = np.where(
+        state_data["Flagged percentage"] > national_flagged,
+        "Above national average",
+        "At or below national average"
     )
 
-    state_long = state_data.melt(
-        id_vars="state",
-        var_name="Measure",
-        value_name="Missing percentage"
+    state_data = state_data.sort_values(
+        "Flagged percentage",
+        ascending=True
     )
-
-    state_long["Measure"] = state_long["Measure"].map({
-        "haz": "HAZ",
-        "waz": "WAZ",
-        "whz": "WHZ"
-    })
 
     fig = px.bar(
-        state_long,
-        x="Missing percentage",
+        state_data,
+        x="Flagged percentage",
         y="state",
-        color="Measure",
-        barmode="group",
+        orientation="h",
+        color="Comparison",
         color_discrete_map={
-            "HAZ": NAVY,
-            "WAZ": BLUE,
-            "WHZ": STEEL
+            "Above national average": ALERT,
+            "At or below national average": GREY
         },
-        title="Weighted missingness by state/UT",
+        title="Ranked DHS-flagged percentage by state/UT",
         labels={
-            "state": "",
-            "Missing percentage": "Missing (%)",
-            "Measure": "Measurement"
+            "state": "State / UT",
+            "Flagged percentage": "Weighted flagged (%)"
         },
         height=750
+    )
+
+    fig.add_vline(
+        x=national_flagged,
+        line_dash="dash",
+        line_color=NAVY,
+        annotation_text=f"National average: {national_flagged:.2f}%"
     )
 
     st.plotly_chart(fig, width="stretch")
 
     so_what(
-        "States with higher missingness need stronger measurement "
-        "and recording checks before comparisons are made."
+        "States above the national average may need closer review of "
+        "measurement and data-recording quality."
+    )
+
+    st.caption(
+        "State comparison uses all available records across India, "
+        "independent of child-level sidebar filters."
     )
 
 
 # ==================================================
 # TAB 3: DO ERRORS CHANGE RESULTS?
 # ==================================================
+
 with tab3:
 
     st.subheader("Relationship between flagged records and stunting")
 
     d = load_districts()
 
-    # Use only districts with both values available
     valid_d = d[
         ["pct_implausible", "stunting", "district_label"]
     ].dropna(
@@ -347,12 +397,12 @@ with tab3:
     st.plotly_chart(fig, width="stretch")
 
     st.metric(
-        "Spearman correlation (ρ)",
+        "Spearman correlation",
         f"{rho:.2f}"
     )
 
     st.caption(
-        f"p-value: {p:.4g} · Districts analysed: {len(valid_d)}"
+        f"p-value: {p:.4g} | Districts analysed: {len(valid_d)}"
     )
 
     st.caption(
@@ -374,7 +424,7 @@ with tab3:
 
         st.image(
             str(comparison_image),
-            caption="District comparison before and after accounting for flagged records",
+            caption="Before vs after cleaning",
             width="stretch"
         )
 
@@ -385,13 +435,13 @@ with tab3:
         )
 
     so_what(
-        "Checking the results before and after accounting for flagged "
-        "measurements helps us understand whether data-quality issues "
-        "change district-level interpretation."
+        "Comparing raw and cleaned data helps show how data-quality "
+        "corrections affect the interpretation of results."
     )
 
 
 # --------------------------------------------------
 # SOURCE NOTE
 # --------------------------------------------------
+
 source_note()
